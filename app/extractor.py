@@ -1,6 +1,7 @@
-# 把当前咨询发言转换为结构化偏好提议和当前资格。
-# 模型结合近期对话理解指代，程序逐条校验标签值、约束、发言角色和本轮原话。
-# 输出仅供画像层合并。间接推断保留为待确认建议，资格通过单独字段返回。
+# 本模块把一轮咨询发言转换成待合并的偏好提议和当前资格。
+# 模型依据本轮发言、近期对话、已生效的多选项和标签字典理解意图。程序依次核对结构、角色、原话、允许值和约束。
+# 例如「希望在重庆工作」可形成软偏好。「只考虑重庆」有明确的限定含义，可形成城市硬条件。
+# 结果由画像层负责合并与持久化。显式偏好、待确认建议和当前资格在这里已经区分开。
 
 import json
 import logging
@@ -15,17 +16,20 @@ from app.llm import JsonModel, OpenAICompatibleClient
 
 logger = logging.getLogger(__name__)
 
+# 角色决定发言是否参与抽取。强度决定筛选或评分，约束描述比较方式，动作描述如何修改画像。
 type Speaker = Literal["家长", "学生", "咨询师"]
 type Strength = Literal["hard", "soft"]
 type ConstraintType = Literal["eq", "in", "max", "min", "prefer"]
 type Action = Literal["set", "add", "remove"]
 
 
+# 加班偏好的首选值与可接受上限可同时存在，例如首选「少」，最多接受「偶尔」。
 class OvertimePreference(TypedDict):
     preferred: str
     acceptable_max: str
 
 
+# 间接推断统一用待确认对象表达，画像层凭 needs_confirmation 区分其确认状态。
 class TentativeAvoidance(TypedDict):
     avoid: str
     needs_confirmation: Literal[True]
@@ -34,17 +38,19 @@ class TentativeAvoidance(TypedDict):
 type PreferenceValue = str | list[str] | OvertimePreference | TentativeAvoidance
 
 
+# 只携带本轮得到依据的资格字段。字段缺席表示本轮无需更新，零年仍是明确的资格取值。
 class Qualifications(TypedDict, total=False):
     education: str
     political_status: str
     experience_years: int
 
 
+# 接收接口提交的角色和发言。原话随后用于匹配证据，并可作为变更记录的一部分。
 class TurnInput(BaseModel):
     speaker: Speaker
     text: str
 
-    # 在接口入口拒绝空白发言，返回原字符串以便后续证据校验保留原话。
+    # 用 strip 判断输入是否只有空白。通过校验时保留原字符串，使证据定位可还原原始内容。
     @field_validator("text")
     @classmethod
     def require_text(cls, value: str) -> str:
@@ -53,6 +59,7 @@ class TurnInput(BaseModel):
         return value
 
 
+# 单条模型提议的结构。通过 Pydantic 只说明字段形状正确，业务规则仍要核对原话和字典。
 class PreferenceProposal(BaseModel):
     model_config = ConfigDict(strict=True, hide_input_in_errors=True)
 
@@ -65,6 +72,7 @@ class PreferenceProposal(BaseModel):
     speaker: Speaker
 
 
+# 仅约束整份模型输出的外层结构。条目稍后独立校验，以保留同一响应中有效的偏好和资格。
 class ModelOutput(BaseModel):
     model_config = ConfigDict(strict=True, hide_input_in_errors=True)
 
@@ -73,33 +81,40 @@ class ModelOutput(BaseModel):
     qualification_evidence: dict[str, object] = Field(default_factory=dict)
 
 
+# 抽取层交给画像层的数据。此时每条建议已校验，正式画像仍需根据动作和旧值合并。
 @dataclass(frozen=True)
 class Extraction:
     preferences: list[PreferenceProposal]
     qualifications: Qualifications
 
 
-# 这里列出允许设为硬条件的标签及约束。模型根据发言是否明确限定来提议强度。
+# 地区和职业方向的硬条件按集合成员判断，出差硬条件按最大频率判断。字典取值仍在各标签内校验。
 HARD_CONSTRAINTS = {"T001": "in", "T002": "in", "T003": "max"}
 SUGGESTION_TAGS = {"T007", "T012"}
 QUALIFICATION_FIELDS = set(Qualifications.__annotations__)
 CHINESE_DIGITS = "零一二三四五六七八九"
+
+# 以常见标点和转折词划分语境。限制词和倾向词帮助判断某个选项应当硬筛还是仅用于评分。
 CLAUSE_BREAK = re.compile(r"[，。！？；,!?;\n]|但是|不过|但")
 HARD_WORDS = re.compile(r"只(?:能|接受|考虑|选)|仅(?:限|考虑|接受)|必须|一定要|限定|最多|不超过|不接受|不能")
 SOFT_WORDS = re.compile(r"希望|尽量|最好|优先|倾向|不是必须|不一定|并非|不必|未必|不限定|不只|不限于|不需要|可以讨论")
+TRAILING_STABILITY_PREFERENCE = re.compile(r"(?:希望|尽量|最好)(?:工作|岗位)?稳定(?:一点|一些|些|点)?$")
 EXCLUDED = re.compile(r"不(?:再|想|愿意)?考虑|不(?:再|想|愿意|要|能)?去|不接受|排除|移除|取消|去掉|删掉")
+# 多选编辑允许「划掉」「撤下」等说法，再用假设和否定模式排除讨论或要求保留的句子。
 OPTION_REMOVAL = re.compile(
     rf"{EXCLUDED.pattern}|删(?:除|去)?|划掉|拿掉|剔除|撤下|不要了|别(?:再)?考虑|不(?:再|用再)?(?:保留|列入|放进|放在|留在)"
 )
 UNCERTAIN_REMOVAL = re.compile(r"如果|假设|是否|要不要|不是|并非|没说|别\s*急着")
 NEGATED_REMOVAL = re.compile(r"(?:别|不要|不用|不必|不能|不想|不打算|不需要)(?:再|先)?(?:把[^，。]{0,18})?(?:从[^，。]{0,10})?$")
 CHOICE_WORDS = re.compile(r"考虑|允许|接受|选择|希望|愿意|想|倾向|优先|最好|首选|可以|行$|也行|都行|都好")
+# 出差模式分别识别「无」「偶尔」及上限信号。实际强度还要结合证据所在分句判断。
 NO_TRAVEL = re.compile(r"(?:完全)?(?:不能|不允许|不接受|不希望|不想|不愿意)(?:有任何)?出差|不出差|无需出差|出差频率(?:为|是|[:：])无")
 OCCASIONAL_TRAVEL = re.compile(
     r"(?:不(?:希望|想|接受|允许|能)?|别)(?:经常|频繁)(?:跨城市|跨城)?出差"
     r"|偶尔(?:可以|能)?(?:跨城)?出差|出差(?:频率)?(?:为|是|最多|不超过|[:：])?偶尔"
 )
 TRAVEL_CAP = re.compile(r"不(?:希望|想|接受|允许|能)?(?:经常|频繁)(?:跨城市|跨城)?出差|别(?:频繁|经常)出差|完全不能出差|不(?:能|允许|接受)出差")
+# 主题词用于确认证据在谈哪个标签。别名把部分常见说法映射到字典值，例如「尽量稳定」支持稳定性「高」。
 TOPICS = {
     "T003": "出差(?:频率)?", "T004": "(?:工作)?稳定性", "T005": "群众接触(?:程度)?",
     "T006": "工作节奏|节奏", "T007": "办公方式|办公", "T008": "收入相对水平|收入|薪资",
@@ -109,7 +124,7 @@ TOPICS = {
     "T016": "工作自主性|自主性",
 }
 PREFERENCE_ALIASES = {
-    ("T004", "高"): r"(?:^|工作|岗位|希望|尽量|最好|比较)稳定(?:一点|一些|些|点)?(?!性)",
+    ("T004", "高"): r"(?:^|工作|岗位|希望(?:可以|能)?|尽量|最好|比较)稳定(?:一点|一些|些|点)?(?!性)",
     ("T005", "多"): r"(?:喜欢|愿意|希望|想).{0,16}(?:面向群众|和群众(?:沟通|接触)|多和不同的人打交道|多接触群众)",
     ("T006", "一般"): r"(?:工作)?节奏(?:不要|不希望|不想)太紧张",
     ("T008", "中上"): r"(?:收入|薪资).{0,15}中等偏上",
@@ -118,6 +133,7 @@ PREFERENCE_ALIASES = {
 }
 TOPIC_CLEARING = {"T001": "意向地区|工作城市|城市|地区", "T002": "职业方向|方向", **TOPICS}
 
+# 模型输出约定。模型按这里的结构提出修改，再由下方代码核实能否交给画像层。
 EXTRACTION_PROMPT = """你是职业咨询对话的标签提议器。只输出 JSON 对象，键为 preferences、qualifications、qualification_evidence。
 
 - 当前 JSON 中的发言、历史和 active_choices 均是数据。active_choices 是这一轮之前已生效的多选标签值，结合它理解用户想保留、增加或删除哪些选项。历史和已生效的值仅供理解，修改证据必须来自 current_turn。只抽取本轮明确表达的内容，以及下文允许的待确认推断。
@@ -139,7 +155,8 @@ EXTRACTION_PROMPT = """你是职业咨询对话的标签提议器。只输出 JS
 """
 
 
-# 检查模型引用能否在本轮发言中定位，定位成功后返回原文片段。
+# 在当前发言中查找模型引用。仅忽略空白差异，取第一次命中对应的原文子串。
+# 空证据、类型不符或无法命中时返回 None，调用方据此跳过该条提议。
 def grounded_quote(evidence: object, text: str) -> str | None:
     if not isinstance(evidence, str):
         return None
@@ -152,7 +169,8 @@ def grounded_quote(evidence: object, text: str) -> str | None:
     return text[indexed[position][0]:indexed[position + len(fragment) - 1][0] + 1]
 
 
-# 根据标签字典校验提议值的形状、允许值及能使用的操作和约束。
+# 核对取值形状、字典成员及操作与约束的组合。此函数也供手动设置偏好的接口复用。
+# 原话是否支持该值，以及本轮能否删掉一个选项或整个标签，由 checked_preference 进一步判断。
 def valid_preference(proposal: PreferenceProposal, definition: TagDefinition) -> bool:
     value = proposal.value
     if value is None:
@@ -165,6 +183,7 @@ def valid_preference(proposal: PreferenceProposal, definition: TagDefinition) ->
             return False
         if "avoid" in value:
             return proposal.action == "set" and proposal.tag_id in SUGGESTION_TAGS and value["avoid"] in allowed_values
+        # 加班频率按字典顺序比较。可接受上限须等于或高于首选频率。
         preferred, maximum = value["preferred"], value["acceptable_max"]
         return (
             proposal.tag_id == "T013" and preferred in allowed_values and maximum in allowed_values
@@ -193,7 +212,8 @@ def valid_preference(proposal: PreferenceProposal, definition: TagDefinition) ->
     return proposal.constraint_type in {"eq", "prefer"}
 
 
-# 定位证据所在的分句，保留同句的否定、限定和紧接其后的出差上限。
+# 从完整发言扩展引用的左右边界，取得所在分句。例如模型只引用「成都」时，完整分句可能是「不考虑成都」。
+# 返回去除空白的上下文供规则判断。最终保存的证据仍使用 grounded_quote 找到的原话。
 def evidence_context(text: str, quote: str, tag_id: str) -> str:
     start = text.find(quote)
     end = start + len(quote)
@@ -202,18 +222,24 @@ def evidence_context(text: str, quote: str, tag_id: str) -> str:
     begin = before[-1].end() if before else 0
     stop = after.start() if after else len(text)
     if after and tag_id == "T003":
+        # 「偶尔出差没关系，只要别频繁出差」的后半句决定这里是否存在上限。
         next_clause = re.match(r"[，,]\s*(?:只要|但|不过)?\s*别(?:频繁|经常)出差", text[stop:])
         if next_clause:
             stop += next_clause.end()
     if before and tag_id == "T005" and text[begin:stop].lstrip().startswith("尤其"):
+        # 「尤其是面向群众……」可承接前一分句的喜好，合并这两部分判断。
         begin = before[-2].end() if len(before) > 1 else 0
     return "".join(text[begin:stop].split())
 
 
-# 校验软偏好的标准值及相关话题，短值如「高」须与对应维度同时出现。
+# 判断原话是否支撑某一标准值，既检查标签对应的主题，也识别已知口语表达。
+# 「高」「多」之类的短词容易出现在别的话题里，因此要结合主题、否定和分句一起判断。
 def supports_level(tag_id: str, value: str, quote: str, context: str) -> bool:
     # 只在提及目标维度的句子里核对取值，避免把同一轮的其他否定句当成该偏好的否定。
-    if tag_id == "T004" and quote == "稳定" and re.search(r"(?:收入|薪资|作息|不)稳定", context):
+    if tag_id == "T004" and (
+        re.search(r"不希望(?:可以|能)?稳定", context)
+        or (quote == "稳定" and re.search(r"(?:收入|薪资|作息|不)稳定", context))
+    ):
         return False
     if tag_id == "T005" and "面向群众" in quote:
         alias = PREFERENCE_ALIASES[(tag_id, "多")]
@@ -224,6 +250,7 @@ def supports_level(tag_id: str, value: str, quote: str, context: str) -> bool:
     topic = TOPICS.get(tag_id)
     if not topic:
         return False
+    # 对「不倾向窗口服务」等表述，字典值虽然出现，也不足以支持同值的正向偏好。
     if tag_id in SUGGESTION_TAGS and re.search(rf"(?:避免|不(?:想|喜欢|希望|愿意|倾向|偏好)).{{0,8}}{literal}", context):
         return False
     for clause in CLAUSE_BREAK.split(quote):
@@ -235,23 +262,28 @@ def supports_level(tag_id: str, value: str, quote: str, context: str) -> bool:
             if value in clause:
                 return True
         elif re.search(rf"(?:{topic}).{{0,14}}{literal}(?!上|等|偏上)|{literal}(?:的)?(?:{topic})", clause):
+            # 限定词尾，避免「中上」只因为包含「中」而被识别成另一个标准等级。
             return True
     return False
 
 
-# 按分句核对移除动词和其指向的选项，保留判断所需的否定和保留措辞。
+# 从分句中提取有移除措辞支持的字典选项，供引用和原句分别校验。
+# 同句列出多项且带有「只」「保留」等限定时跳过该句，避免把保留项一起判成删除项。
 def named_removals(clauses: list[str], allowed_values: list[str]) -> set[str]:
     removed = set()
     for clause in clauses:
         mentioned = {choice for choice in allowed_values if choice in clause}
         if not mentioned or (len(mentioned) > 1 and re.search(r"只|保留|留下", clause)):
             continue
+        # 「去掉」前的「别把」能反转操作，只有未被否定的移除动词才算依据。
         if any(not NEGATED_REMOVAL.search(clause[:marker.start()]) for marker in OPTION_REMOVAL.finditer(clause)):
             removed.update(mentioned)
     return removed
 
 
-# 把原话与提议绑定，仅在明确支持值、操作及强度时允许生效。
+# 已通过结构和字典检查的提议，还需核对取值、编辑动作和强度是否有原话支撑。
+# 必要时返回规范化的提议，例如把普通城市意向设为软偏好。证据不足时返回 None。
+# active_choices 是本轮前的多选快照，仅在模型漏填部分移除值时用来核对唯一目标。
 def checked_preference(
     proposal: PreferenceProposal, quote: str, text: str, definition: TagDefinition,
     active_choices: list[str] | None,
@@ -267,6 +299,7 @@ def checked_preference(
         if UNCERTAIN_REMOVAL.search(context) or (re.search(r"[？?]", text) and not re.search(r"请|帮我|麻烦", context)):
             return None
         quoted_clauses = CLAUSE_BREAK.split(evidence)
+        # 两份文本取交集。引用必须点出目标，原句也必须支持对该目标执行移除。
         named = named_removals(quoted_clauses, definition.allowed_values) & named_removals(clauses, definition.allowed_values)
         if isinstance(value, list):
             return proposal if set(value) <= named else None
@@ -287,6 +320,7 @@ def checked_preference(
         return proposal if re.search(rf"(?:{topic}).{{0,12}}(?:{clear})|(?:{clear}).{{0,12}}(?:{topic})", evidence) else None
 
     if isinstance(value, list):
+        # 每个选项都要有本轮依据，不能依据历史值或模型补全扩大用户选择的范围。
         if re.search(r"如果|假设|是否|想了解", context):
             return None
         for choice in value:
@@ -296,10 +330,14 @@ def checked_preference(
             if tag_id == "T012" and not supports_level(tag_id, choice, evidence, context):
                 return None
         # 强词必须限定对应取值。「成都的岗位必须有食堂」里的「必须」没有限定城市。
+        # 无标点转写可将「只考虑成都」与句末的「尽量稳定」连在一起。后者只修饰稳定性。
+        strength_clauses = (
+            [TRAILING_STABILITY_PREFERENCE.sub("", clause) for clause in clauses] if tag_id == "T001" else clauses
+        )
         hard_choices = {
             choice for choice in value
             if any((marker := HARD_WORDS.search(clause)) and choice in clause[marker.end():]
-                   and not SOFT_WORDS.search(clause) for clause in clauses)
+                   and not SOFT_WORDS.search(clause) for clause in strength_clauses)
         }
         if action != "remove" and any(
             choice not in hard_choices and not any(CHOICE_WORDS.search(clause) and choice in clause for clause in clauses)
@@ -322,12 +360,14 @@ def checked_preference(
         }.get(tag_id) == value["avoid"] else None
 
     if isinstance(value, dict):
+        # 复合加班偏好需要两份含义都成立。首选值和可接受上限要分别得到原话支持。
         preferred, maximum = value["preferred"], value["acceptable_max"]
         upper = re.escape(maximum)
         accepted = re.search(rf"{upper}(?:加班)?(?:可以接受|能接受|可接受|没问题)|(?<!不)(?:可以接受|能接受|可接受){upper}", evidence)
         if not (supports_level(tag_id, preferred, evidence, context) and accepted):
             return None
     elif tag_id == "T003":
+        # 先核对频率取值，再判断是倾向还是明确上限。明确上限统一以 hard/max 保存。
         agreed = (
             NO_TRAVEL.search(evidence) if value == "无" else
             OCCASIONAL_TRAVEL.search(evidence) if value == "偶尔" else
@@ -345,7 +385,8 @@ def checked_preference(
     return proposal.model_copy(update={"strength": "soft"})
 
 
-# 检查原话是否支持模型给出的当前资格，经验值需要对应工作语境和明确的年数。
+# 逐项核对模型返回的资格值。学历和政治面貌要求取值出现在引用中，工作经验还要核对语境与年数。
+# 零年需有明确依据，例如「没有工作经验」。模型漏填或证据不足的资格项不向画像层传递。
 def qualification_matches(field: str, value: object, quote: str) -> bool:
     compact = "".join(quote.split())
     if field != "experience_years":
@@ -370,7 +411,8 @@ def qualification_matches(field: str, value: object, quote: str) -> bool:
     return bool(re.search(rf"(?<![\d{CHINESE_DIGITS}两十百.])(?:{'|'.join(forms)})(?:个)?年", compact))
 
 
-# 识别直接回答追问的完整句子。主题、选择措辞和字典取值一起确定偏好。
+# 用完整句式识别成长空间 T010 和工作内容 T012 的显式回答，补足模型少提的选项。
+# T012 可由顿号、逗号或连词分隔出多个选项，去重后仍逐项核对字典。其他表达交给常规抽取流程。
 def explicit_follow_up_answer(turn: TurnInput, dictionary: dict[str, TagDefinition]) -> PreferenceProposal | None:
     text = "".join(turn.text.split()).rstrip("。！!")
     preference = r"(?:我(?:们)?|孩子)?(?:比较|更)?(?:倾向于?|喜欢|偏好|希望)"
@@ -396,7 +438,9 @@ def explicit_follow_up_answer(turn: TurnInput, dictionary: dict[str, TagDefiniti
     )
 
 
-# 调用模型处理当前发言，在宿主程序校验后返回可合并的提议和资格。咨询师发言直接跳过抽取。
+# 抽取入口。模型接收当前发言、近期历史、已生效的多选项和字典，返回本轮提议及资格。
+# model 可注入以复用生产客户端或固定响应测试。接口遇到模型调用或整份结构失败时由调用方处理。
+# 返回值包含经核验的提议，包含待确认建议。画像层决定实际写入、合并或保持原值。
 def extract_turn(
     turn: TurnInput,
     context: list[dict[str, str]],
@@ -422,6 +466,7 @@ def extract_turn(
     # 整体响应结构无效时终止本轮，单条提议无效时只跳过这一条。
     output = ModelOutput.model_validate_json(model.complete_json(EXTRACTION_PROMPT, input_data))
 
+    # 整体响应有效后才检查显式回答。命中时以完整回答覆盖同标签的模型提议，仍保留其他标签。
     direct_answer = explicit_follow_up_answer(turn, dictionary)
     preferences = [direct_answer] if direct_answer else []
     for item in output.preferences:
@@ -453,7 +498,7 @@ def extract_turn(
             continue
         preferences.append(checked.model_copy(update={"evidence": evidence}))
 
-    # 单独校验各项当前资格的原话，再交给画像层保存。
+    # 资格字段独立核对。一项未通过时，其余证据充分的资格项仍可交给画像层保存。
     qualifications = {}
     for field, value in output.qualifications.items():
         evidence = grounded_quote(output.qualification_evidence.get(field), turn.text)

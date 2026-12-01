@@ -107,6 +107,38 @@ def test_evidence_must_support_value_and_strength(dictionary):
     assert (remove.value, remove.action) == (["成都"], "remove")
 
 
+@pytest.mark.parametrize(("text", "evidence", "strength"), [
+    ("我们只考虑成都本地的岗位尽量稳定一点", "我们只考虑成都本地的岗位", "hard"),
+    ("我们只考虑成都本地的岗位，尽量稳定一点。", "我们只考虑成都本地的岗位", "hard"),
+    ("我们尽量只考虑成都本地的岗位尽量稳定一点", "只考虑成都本地的岗位", "soft"),
+    ("我们只考虑成都不是必须尽量稳定一点", "只考虑成都", "soft"),
+])
+def test_city_strength_is_independent_of_trailing_stability_preference(dictionary, text, evidence, strength):
+    turn = TurnInput(speaker="家长", text=text)
+    city, stability = extract_turn(turn, [], dictionary, FakeModel([
+        proposal("T001", ["成都"], evidence, constraint_type="in"),
+        proposal("T004", "高", "尽量稳定一点"),
+    ])).preferences
+
+    assert (city.value, city.strength, city.constraint_type, city.evidence) == (["成都"], strength, "in", evidence)
+    assert (stability.value, stability.strength) == ("高", "soft")
+
+
+@pytest.mark.parametrize(("text", "evidence", "expected"), [
+    ("希望可以稳定一点", "希望可以稳定一点", True),
+    ("希望能稳定一点", "希望能稳定一点", True),
+    ("不希望可以稳定一点", "希望可以稳定一点", False),
+    ("希望收入可以稳定一点", "希望收入可以稳定一点", False),
+])
+def test_stability_preference_with_colloquial_auxiliary(dictionary, text, evidence, expected):
+    turn = TurnInput(speaker="学生", text=text)
+    preferences = extract_turn(turn, [], dictionary, FakeModel([
+        proposal("T004", "高", evidence, speaker="学生"),
+    ])).preferences
+
+    assert [(p.tag_id, p.value, p.strength) for p in preferences] == ([("T004", "高", "soft")] if expected else [])
+
+
 # 单个城市移除与清空整个条件分别校验，问句、假设和未知城市均不能补成移除。
 @pytest.mark.parametrize(("text", "evidence", "expected"), [
     ("算了，还是不考虑重庆了", "算了，还是不考虑重庆了", [("remove", ["重庆"])]),

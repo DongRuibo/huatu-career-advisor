@@ -19,6 +19,7 @@ export default defineConfig(({ mode }) => {
         '/api': {
           target,
           changeOrigin: true,
+          ws: true,
           // /api 是工作台的代理前缀，FastAPI 按去掉前缀后的路由处理。
           rewrite: (path) => path.replace(/^\/api/, ''),
         },

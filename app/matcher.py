@@ -1,6 +1,7 @@
-# 确定性岗位匹配引擎，使用正式画像、岗位数据和标签字典生成候选与评分明细。
-# 先核对硬条件，再按已知软偏好评分，同时保留未知项和评分覆盖情况。
-# 资格条件单独生成参考提示，排序和理由由同一次规则计算得出。
+# 本模块用正式画像、岗位事实和标签字典计算候选岗位与解释明细。
+# 先根据城市、职业方向和出差上限筛选。已知冲突会排除岗位，硬条件资料缺失会标记待确认。
+# 对保留岗位计算已知软偏好的等权平均分，并返回参与评分的项数和未知项数。资格要求单独输出参考提示。
+# match_session 负责读取数据库，match_jobs 负责计算。同一组输入可以在测试中重复得到相同结果。
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -15,17 +16,20 @@ from app.dictionary import TagDefinition, load_dictionary
 from app.extractor import HARD_CONSTRAINTS
 from app.profile import ActivePreferenceValue, Preference, Profile, get_profile
 
+# 硬条件为候选的总体状态。偏好明细还需表达软偏好的完全满足、部分满足和未满足。
 type HardStatus = Literal["confirmed", "pending_confirmation"]
 type AssessmentStatus = Literal["confirmed", "matched", "partially_matched", "unmet", "pending_confirmation"]
 type QualificationStatus = Literal["meets_requirement", "preparation_needed", "pending_confirmation", "reference_only"]
 
 
+# 岗位某项标签的标准值及资料依据。证据缺失时仍可使用合法标签值进行比较。
 @dataclass(frozen=True)
 class JobTag:
     value: str
     evidence: str | None = None
 
 
+# 匹配所需的岗位字段。tags 以标签 ID 索引单条事实，资格要求保存在独立字段中。
 @dataclass(frozen=True)
 class MatchJob:
     job_id: str
@@ -40,6 +44,7 @@ class MatchJob:
     tags: dict[str, JobTag] = field(default_factory=dict)
 
 
+# 对一项偏好的比较结果，保留用户取值、岗位取值和证据。硬条件与未知项的 score 均为空。
 @dataclass(frozen=True)
 class PreferenceAssessment:
     tag_id: str
@@ -52,12 +57,14 @@ class PreferenceAssessment:
     detail: str
 
 
+# 只统计软偏好。已知的零分项计为已评分，资料未知项另计，以说明总分覆盖了多少偏好。
 @dataclass(frozen=True)
 class ScoringCoverage:
     scored_preferences: int
     unknown_preferences: int
 
 
+# 岗位参考要求与用户当前资格的对照结果，可用于展示缺口或提示需进一步确认。
 @dataclass(frozen=True)
 class QualificationHint:
     tag_id: str
@@ -67,6 +74,7 @@ class QualificationHint:
     detail: str
 
 
+# 一个候选岗位及其完整解释。总分来自软偏好，硬条件状态、未满足项、未知项和资格提示分别保留。
 @dataclass(frozen=True)
 class MatchResult:
     job_id: str
@@ -84,9 +92,10 @@ class MatchResult:
     qualification_hints: list[QualificationHint]
 
 
-# 读取某个岗位的标签事实，城市和方向以主表为准。没有有效取值时返回空值。
+# 根据标签定义取得岗位事实。地区和方向与主表同步，主表值与标签不一致时以主表为准。
+# 返回 None 表示事实缺失或取值不在字典中，调用方会按未知情况处理。
 def job_fact(job: MatchJob, definition: TagDefinition) -> JobTag | None:
-    # 城市和方向以岗位字段为准。其余取值须通过字典校验才用于筛选或评分。
+    # 字段与标签一致时保留原始标签依据，需要按字段回退时用字段生成相应说明。
     tag = job.tags.get(definition.tag_id)
     if definition.tag_id == "T001" and (tag is None or tag.value != job.city):
         tag = JobTag(job.city, f"岗位资料的工作城市：{job.city}") if job.city is not None else None
@@ -95,7 +104,8 @@ def job_fact(job: MatchJob, definition: TagDefinition) -> JobTag | None:
     return tag if tag is not None and tag.value in definition.allowed_values else None
 
 
-# 对已知岗位值计算一项软偏好的 0 到 1 分，支持多选、避开偏好和有序量级。
+# 对已知岗位值计算单条软偏好得分，范围为零到一。多选按集合命中，避开偏好按是否避开目标，普通无序值按相等。
+# 有序标签按字典的档位比较。零表示已知但不满足，岗位资料未知的情况由 match_jobs 先行处理。
 def soft_score(preference: Preference, job_value: str, definition: TagDefinition) -> float:
     value = preference.value
     # 多选和避开偏好按命中打分，有序标签按字典量级差距降分。
@@ -109,7 +119,7 @@ def soft_score(preference: Preference, job_value: str, definition: TagDefinition
     order = definition.allowed_values
     position = order.index(job_value)
     if isinstance(value, dict):
-        # 加班超出可接受上限时给零分，仍由软偏好决定排序。
+        # 加班超出可接受上限时给零分。在可接受范围内，仍按距离首选值的档位差评分。
         if position > order.index(value["acceptable_max"]):
             return 0.0
         distance = abs(position - order.index(value["preferred"]))
@@ -119,8 +129,10 @@ def soft_score(preference: Preference, job_value: str, definition: TagDefinition
         if preference.tag_id in {"T004", "T005"}:
             difference = -difference
         if preference.constraint_type == "max":
+            # 上限型偏好只扣超出上限的档位分，例如工作节奏比上限更从容时仍得满分。
             distance = max(0, difference)
         elif preference.constraint_type == "min" or preference.tag_id == "T008":
+            # 下限型偏好只扣低于下限的档位分。相对收入也使用该规则，例如「较高」满足「中上」。
             distance = max(0, -difference)
         else:
             distance = abs(difference)
@@ -128,7 +140,8 @@ def soft_score(preference: Preference, job_value: str, definition: TagDefinition
     return max(0.0, 1.0 - distance * 0.5)
 
 
-# 对照岗位参考要求和用户已知资格，生成资格提示，供展示和报告引用。
+# 将岗位学历、经验、政治面貌和专业要求整理成参考提示。当前资格只影响提示内容。
+# 在已知范围内按学历层级、工作年数和政治面貌值比较。缺资料时提示待确认，有专业要求时展示原要求。
 def qualification_hints(profile: Profile, job: MatchJob) -> list[QualificationHint]:
     education_order = ["本科", "硕士"]
     fields = (
@@ -146,6 +159,7 @@ def qualification_hints(profile: Profile, job: MatchJob) -> list[QualificationHi
             hints.append(QualificationHint(tag_id, requirement, current, "pending_confirmation", f"岗位参考{name}要求未提供，需确认"))
             continue
         if tag_id == "T020":
+            # 当前画像未存用户专业，因此专业要求只作参考。
             hints.append(QualificationHint(tag_id, requirement, None, "reference_only", f"岗位专业参考要求为{requirement}"))
             continue
 
@@ -157,6 +171,7 @@ def qualification_hints(profile: Profile, job: MatchJob) -> list[QualificationHi
             ))
             continue
         if tag_id == "T017":
+            # 目前只定义了本科、硕士的层级关系，遇到其他学历表达时提示核实。
             if current not in education_order or requirement not in education_order:
                 hints.append(QualificationHint(
                     tag_id, requirement, current, "pending_confirmation", f"{requirement_text}，当前为{current}，需确认学历对应关系",
@@ -180,7 +195,8 @@ def qualification_hints(profile: Profile, job: MatchJob) -> list[QualificationHi
     return hints
 
 
-# 用已加载的数据筛选硬条件并计算软偏好均分，返回稳定排序的候选及解释明细。
+# 接收已加载的画像、岗位与标签字典，计算候选列表。正式偏好按硬条件和软偏好分组，资格留给提示生成。
+# 对每个候选保留硬条件核对结果、各项软偏好得分及依据，再按硬条件状态、总分和岗位 ID 排序。
 def match_jobs(
     profile: Profile, jobs: Iterable[MatchJob], dictionary: Mapping[str, TagDefinition],
 ) -> list[MatchResult]:
@@ -198,6 +214,7 @@ def match_jobs(
             continue
         hard_conditions = []
         rejected = False
+        # 硬条件以合取处理。任意一项已知且不满足就停止检查该岗位。
         for preference, definition in hard:
             fact = job_fact(job, definition)
             if fact is None:
@@ -237,6 +254,7 @@ def match_jobs(
                 continue
             score = soft_score(preference, fact.value, definition)
             confirmed_scores.append(score)
+            # 用相同的单项得分决定可展示状态，供理由与未满足项从同一份明细生成。
             if score == 1.0:
                 status, description = "matched", "满足软偏好"
             elif score > 0:
@@ -253,6 +271,7 @@ def match_jobs(
         unknown_soft = [item.tag_id for item in soft_scores if item.status == "pending_confirmation"]
         matches.append(MatchResult(
             job_id=job.job_id, name=job.name, city=job.city, direction=job.direction,
+            # 只平均有评分的项目。例如 1 分、0.5 分和一项未知，最终为 0.75 分，覆盖为 2 项已评分与 1 项未知。
             score=mean(confirmed_scores) if confirmed_scores else None,
             hard_condition_status="pending_confirmation" if unknown_hard else "confirmed",
             hard_conditions=hard_conditions,
@@ -275,7 +294,8 @@ def match_jobs(
     ))
 
 
-# 组装会话画像、可匹配岗位和标签字典，将数据交给不访问数据库的匹配函数。
+# 匹配的数据库入口。读取指定会话画像、可匹配岗位和字典，再批量查出这些岗位的标签依据。
+# 按岗位 ID 组装 MatchJob 后统一交给 match_jobs，测试可以直接构造这些数据复用同一套规则。
 def match_session(session_id: UUID) -> list[MatchResult]:
     # 在这里读取数据库并组装岗位。match_jobs 接收已加载的数据，可直接用固定样本测试。
     profile = get_profile(session_id)
@@ -287,6 +307,7 @@ def match_session(session_id: UUID) -> list[MatchResult]:
                 "FROM jobs WHERE is_matchable"
             )
             jobs = {row["job_id"]: MatchJob(**row) for row in cursor}
+            # 一次读取这批岗位的关联标签，组装后各岗位都能按标签 ID 查询事实与依据。
             cursor.execute(
                 "SELECT job_id, tag_id, value, evidence FROM job_tags WHERE job_id = ANY(%s)",
                 (list(jobs),),

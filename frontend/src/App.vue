@@ -87,7 +87,7 @@ function openView(next: typeof view.value) {
       <p v-if="sessionError" class="notice notice-error session-error" role="alert">创建会话失败 · {{ sessionError }}</p>
       <div class="workbench">
         <aside class="dialogue-column" aria-label="咨询对话区">
-          <ConversationPanel :session-id="sessionId" :entries="entries" :locked="locked" :submit="submit" />
+          <ConversationPanel :session-id="sessionId" :entries="entries" :locked="locked" :active="view === 'consultation'" :submit="submit" />
         </aside>
         <div class="results-column">
           <ProfilePanel :session-id="sessionId" :profile="profile" :loading="refreshing" :locked="locked" :error="profileError" :update="update" @edit="/* 打开选中标签的偏好编辑表单 */ (tagId) => { editor = { tagId } }" @refresh="refresh" />

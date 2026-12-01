@@ -1,6 +1,7 @@
-# 管理咨询会话、发言、当前偏好、资格、待确认建议和修正历史。
-# 提交一轮时先校验抽取结果，再按覆盖、追加或移除规则合并，并在同一事务中保存。
-# 手动修改和显式确认建议是独立入口，匹配引擎使用已生效画像。
+# 本模块负责读取和更新咨询会话中的画像，保存发言、正式偏好、当前资格、待确认建议和变更历史。
+# 每轮发言先交给抽取层核验，再按 set、add、remove 修改正式偏好。轮次及本轮的各项更新在同一事务内写入。
+# 例如将「重庆」从「成都、重庆」移除后，「成都」沿用原来的条件强度。修正历史记录前后值及本轮原话。
+# 手动设置和显式确认建议是独立入口。当前生效的偏好供匹配引擎使用，资格则供准备提示使用。
 
 from dataclasses import dataclass, field
 from typing import Literal, TypedDict, cast
@@ -19,14 +20,17 @@ from app.extractor import (
 from app.llm import JsonModel
 
 
+# 会话不存在时由查询或写入入口抛出，接口层据此返回会话未找到的响应。
 class SessionNotFoundError(LookupError):
     pass
 
 
+# 指定会话、标签及证据轮次下已没有可确认的建议时抛出。
 class SuggestionNotFoundError(LookupError):
     pass
 
 
+# 用户显式确认的避开偏好。确认后继续保留要避开的值，并用 False 标记已完成确认。
 class ConfirmedAvoidance(TypedDict):
     avoid: str
     needs_confirmation: Literal[False]
@@ -35,6 +39,7 @@ class ConfirmedAvoidance(TypedDict):
 type ActivePreferenceValue = str | list[str] | OvertimePreference | ConfirmedAvoidance
 
 
+# 当前生效的偏好状态。证据字段可以为空，例如用户直接在界面手动设置偏好。
 @dataclass(frozen=True)
 class Preference:
     tag_id: str
@@ -45,6 +50,7 @@ class Preference:
     evidence_text: str | None
 
 
+# 一次偏好变更的前后记录。旧值为空表示新增，新值为空表示撤销。turn_no 是会话内展示的轮次。
 @dataclass(frozen=True)
 class PreferenceChange:
     tag_id: str
@@ -55,6 +61,7 @@ class PreferenceChange:
     turn_no: int | None
 
 
+# 等待用户确认的推断，保存来源轮次主键和原话，并按标签独立于正式偏好读取。
 @dataclass(frozen=True)
 class PreferenceSuggestion:
     tag_id: str
@@ -63,6 +70,7 @@ class PreferenceSuggestion:
     evidence_text: str | None
 
 
+# 一个会话的画像快照。正式偏好与建议均以标签 ID 为键，资格和变更历史单独保留。
 @dataclass(frozen=True)
 class Profile:
     preferences: dict[str, Preference]
@@ -71,6 +79,7 @@ class Profile:
     pending_suggestions: dict[str, PreferenceSuggestion] = field(default_factory=dict)
 
 
+# 提交结果携带本轮序号、实际变更、已抽取的资格及新增建议，供前端更新对话时间线。
 @dataclass(frozen=True)
 class TurnResult:
     turn_id: int
@@ -80,17 +89,19 @@ class TurnResult:
     pending_suggestions: list[PreferenceSuggestion] = field(default_factory=list)
 
 
-# 将单条有效提议合并为新的正式偏好。撤销时返回空值，无变化时复用原对象。
+# 根据一条已校验的提议和原有偏好计算下一状态，供持久化流程使用。
+# 覆盖采用本轮的值和约束。已有多选条件的追加或部分移除沿用原有强度与约束。
+# 返回 None 表示最终无该偏好。无实际变化时返回原对象，调用方用对象身份判断是否记录变更。
 def merge_preference(
     previous: Preference | None, proposal: PreferenceProposal, turn_id: int
 ) -> Preference | None:
-    # 覆盖采用本轮值和约束。追加、部分移除只改选择范围，保留已有强度与约束。
     value = proposal.value
     if isinstance(value, dict) and "avoid" in value:
+        # 待确认建议由 submit_turn 写到建议表。这里只计算正式偏好是否变化。
         return previous
     strength, constraint_type = proposal.strength, proposal.constraint_type
     if proposal.action == "remove":
-        # 空值表示取消整个标签，指定选项则只从已有偏好中移除命中的值。
+        # 空值取消整个标签。单值必须命中当前值，多选则扣除指定选项。
         if previous is None or value is None:
             return None
         if not isinstance(value, list):
@@ -98,6 +109,7 @@ def merge_preference(
         removed = set(value)
         value = [choice for choice in cast(list[str], previous.value) if choice not in removed]
         if not value:
+            # 列表删到只剩零项时清除该标签，避免保存一个无法命中任何岗位的空集合。
             return None
         strength, constraint_type = previous.strength, previous.constraint_type
     elif proposal.action == "add" and previous is not None:
@@ -106,6 +118,7 @@ def merge_preference(
         strength, constraint_type = previous.strength, previous.constraint_type
 
     if isinstance(value, list):
+        # 维持用户表达及已有选项的顺序，剔除重复项。
         value = list(dict.fromkeys(value))
     # 值、强度和约束都未变化时复用旧对象，保留此前的证据与修正记录。
     if previous is not None and (value, strength, constraint_type) == (
@@ -116,20 +129,20 @@ def merge_preference(
     return Preference(proposal.tag_id, value, strength, constraint_type, turn_id, proposal.evidence)
 
 
-# 在数据库写入默认模式的咨询会话，返回数据库生成的会话 UUID。
+# 依靠 sessions 表的默认值创建会话，直接返回数据库生成的 UUID，后续接口据此归属数据。
 def create_session() -> UUID:
     with connect() as conn:
         session_id, = conn.execute("INSERT INTO sessions DEFAULT VALUES RETURNING session_id").fetchone()
     return session_id
 
 
-# 核对调用方连接中是否存在指定会话，缺失时抛出会话未找到错误。
+# 在调用方的数据库连接中检查会话是否存在。不存在时及时结束请求，存在时由调用方继续处理。
 def require_session(conn: Connection, session_id: UUID) -> None:
     if conn.execute("SELECT 1 FROM sessions WHERE session_id = %s", (session_id,)).fetchone() is None:
         raise SessionNotFoundError("会话不存在")
 
 
-# 按标签 ID 读取一个会话的正式偏好以及证据，供合并和匹配使用。
+# 从 user_preferences 读取正式偏好及最后一次变更的证据。以标签 ID 建立索引，供合并和匹配使用。
 def read_preferences(conn: Connection, session_id: UUID) -> dict[str, Preference]:
     with conn.cursor(row_factory=dict_row) as cursor:
         cursor.execute(
@@ -140,7 +153,8 @@ def read_preferences(conn: Connection, session_id: UUID) -> dict[str, Preference
         return {row["tag_id"]: Preference(**row) for row in cursor}
 
 
-# 组合当前偏好、资格、待确认建议和有序修正历史，返回指定会话的画像。
+# 读取指定会话的完整画像。当前状态、资格、修正历史与待确认建议分别来自各自的表。
+# 历史按记录顺序返回，并通过原话记录补出会话内轮次。手动修改可能没有关联轮次。
 def get_profile(session_id: UUID) -> Profile:
     with connect() as conn:
         require_session(conn, session_id)
@@ -150,6 +164,7 @@ def get_profile(session_id: UUID) -> Profile:
                 "SELECT education, political_status, experience_years FROM user_qualifications WHERE session_id = %s",
                 (session_id,),
             )
+            # 仅省略 SQL NULL。明确记录的零年工作经验需要保留在返回结果中。
             qualifications = {key: value for key, value in (cursor.fetchone() or {}).items() if value is not None}
             # 历史查询排除旧版混入的待确认项。建议确认为正式偏好时，新值仍正常出现在历史中。
             cursor.execute(
@@ -171,7 +186,8 @@ def get_profile(session_id: UUID) -> Profile:
     return Profile(preferences, qualifications, changes, suggestions)
 
 
-# 使用同一连接更新或删除正式偏好，并追加含前后取值和证据的历史记录。
+# 用调用方的连接保存正式偏好的下一状态和对应历史。传入 None 时删除当前行，仍追加历史供回查。
+# 复杂取值用 JSONB 保存。旧值或新值缺席时写入 SQL NULL，作为新增或撤销的标记。
 def save_preference_change(
     conn: Connection, session_id: UUID, updated: Preference | None, change: PreferenceChange,
 ) -> None:
@@ -195,7 +211,8 @@ def save_preference_change(
     )
 
 
-# 消费指向同一会话和原话轮次的待确认建议，将其转为正式软偏好。
+# 只确认属于指定会话、指定标签及来源轮次的待确认建议。成功后移除建议并转成正式软偏好。
+# 删除建议与更新画像共用事务。已有正式值相同时消费建议即可，无需再增加一条正式变更。
 def confirm_suggestion(session_id: UUID, tag_id: str, evidence_turn_id: int) -> PreferenceChange | None:
     with connect() as conn:
         require_session(conn, session_id)
@@ -224,7 +241,8 @@ def confirm_suggestion(session_id: UUID, tag_id: str, evidence_turn_id: int) -> 
     return change
 
 
-# 按字典校验手动输入，写入正式画像并记录手动来源。相同值和约束无需追加变更。
+# 用户手动设置偏好时复用标签值校验，并检查硬条件允许的约束类型。通过后直接更新该标签。
+# 手动操作没有来源发言，历史会标识手动修改。值、强度及约束相同时不产生重复记录。
 def set_manual_preference(
     session_id: UUID, tag_id: str, value: str | list[str] | OvertimePreference,
     strength: Strength, constraint_type: ConstraintType,
@@ -232,6 +250,7 @@ def set_manual_preference(
     with connect() as conn:
         require_session(conn, session_id)
         definition = load_dictionary(conn).get(tag_id)
+        # 借用提议类型来检查值和约束。下面保存时按手动操作记录来源。
         proposal = PreferenceProposal(
             tag_id=tag_id, value=value, strength=strength, constraint_type=constraint_type,
             action="set", evidence="", speaker="家长",
@@ -244,6 +263,7 @@ def set_manual_preference(
         if isinstance(value, list):
             value = list(dict.fromkeys(value))
         if tag_id in SUGGESTION_TAGS:
+            # 用户已手动明确该维度时，对应的旧建议不再等待确认。
             conn.execute("DELETE FROM preference_suggestions WHERE session_id = %s AND tag_id = %s", (session_id, tag_id))
         previous = read_preferences(conn, session_id).get(tag_id)
         if previous is not None and (previous.value, previous.strength, previous.constraint_type) == (value, strength, constraint_type):
@@ -255,7 +275,8 @@ def set_manual_preference(
     return change
 
 
-# 读取近期发言，完成抽取校验后保存本轮原话、偏好、待确认建议与已识别资格。
+# 接收一轮发言并更新会话。在抽取前读取近期对话和已生效的城市、方向选项，供模型理解修正对象。
+# 抽取成功后以同一事务写入发言、正式变更、待确认建议和资格。返回值只描述本轮处理结果。
 def submit_turn(session_id: UUID, turn: TurnInput, model: JsonModel | None = None) -> TurnResult:
     with connect() as conn:
         require_session(conn, session_id)
@@ -273,6 +294,7 @@ def submit_turn(session_id: UUID, turn: TurnInput, model: JsonModel | None = Non
         ))
         # 先抽取和校验再写入发言。模型调用或整体校验失败时，本轮没有新记录。
         extracted = extract_turn(turn, context, load_dictionary(conn), model, active_choices=active_choices)
+        # 数据库返回全局主键和会话内轮次。主键连接证据记录，轮次供界面显示。
         turn_id, turn_no = conn.execute(
             "INSERT INTO dialogue_turns (session_id, turn_no, speaker, text) "
             "SELECT %s, COALESCE(MAX(turn_no), 0) + 1, %s, %s FROM dialogue_turns WHERE session_id = %s "
@@ -282,6 +304,7 @@ def submit_turn(session_id: UUID, turn: TurnInput, model: JsonModel | None = Non
 
         changes = []
         suggestions = {}
+        # 合并后及时更新本地画像。同一轮后续提议将基于前一条提议的结果继续处理。
         current = read_preferences(conn, session_id)
         for proposal in extracted.preferences:
             value = proposal.value

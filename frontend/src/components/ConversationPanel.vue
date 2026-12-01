@@ -9,11 +9,13 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { displayValue, tagName } from '../presentation'
 import { scenarios } from '../scenarios'
 import type { DialogueEntry, Speaker, Utterance } from '../types'
+import SpeechInput from './SpeechInput.vue'
 
 const props = defineProps<{
   sessionId?: string
   entries: DialogueEntry[]
   locked: boolean
+  active: boolean
   submit: (turn: Utterance) => Promise<boolean>
 }>()
 const draft = ref('')
@@ -117,5 +119,6 @@ async function send() {
         </div>
       </div>
     </form>
+    <SpeechInput v-if="active && sessionId" :key="sessionId" :session-id="sessionId" :locked="locked" :submit="submit" />
   </section>
 </template>

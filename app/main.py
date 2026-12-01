@@ -22,8 +22,10 @@ from app.profile import (
     require_session, set_manual_preference, submit_turn,
 )
 from app.report import PlanningReport, build_report, render_markdown
+from app.speech_gateway import router as speech_router
 
 app = FastAPI(title="AI 职业规划辅助系统", version="0.1.0")
+app.include_router(speech_router)
 
 
 # 提供可替换的模型依赖。默认值让各业务模块按需创建客户端，测试可由依赖注入提供替身。
